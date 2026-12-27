@@ -1,0 +1,1156 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Portaria Express - Controle de Encomendas</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React e ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel para compilar JSX direto no navegador -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+  <body class="bg-slate-50 text-slate-800 antialiased">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useState, useEffect, useRef } = React;
+
+      const INITIAL_RESIDENTS = [
+        { id: '1', apt: '101', block: 'A', name: 'Ana Carolina Souza', phone: '(91) 98888-1111' },
+        { id: '2', apt: '204', block: 'A', name: 'Marcos Vinicius Lima', phone: '(91) 98888-2222' },
+        { id: '3', apt: '302', block: 'B', name: 'Fernanda Oliveira', phone: '(91) 98888-3333' },
+        { id: '4', apt: '405', block: 'B', name: 'Ricardo Mendes', phone: '(91) 98888-4444' },
+      ];
+
+      const toIsoDate = (date = new Date()) => {
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      };
+
+      const parseDateFromReceivedAt = (receivedAt) => {
+        if (!receivedAt) return '';
+        const match = String(receivedAt).match(/(\d{2})\/(\d{2})\/(\d{4})/);
+        if (!match) return '';
+        return `${match[3]}-${match[2]}-${match[1]}`;
+      };
+
+      const INITIAL_PACKAGES = [
+        {
+          id: 'pkg-1',
+          apt: '101',
+          block: 'A',
+          resident: 'Ana Carolina Souza',
+          phone: '(91) 98888-1111',
+          carrier: 'Mercado Livre',
+          barcode: '7891234567890',
+          pin: '4829',
+          status: 'Pendente',
+          receivedAt: new Date().toLocaleString('pt-BR'),
+          receivedDate: toIsoDate(),
+          pickedUpAt: null,
+        },
+      ];
+
+      // Camada IndexedDB
+      const DB_NAME = 'PortariaExpressDB';
+      const DB_VERSION = 1;
+      const STORE_NAME = 'app_state';
+      const MAX_DAILY_BACKUPS = 14;
+      const DAY_MS = 24 * 60 * 60 * 1000;
+
+      const openDB = () =>
+        new Promise((resolve, reject) => {
+          if (!('indexedDB' in window)) {
+            reject(new Error('IndexedDB não suportado'));
+            return;
+          }
+          const req = indexedDB.open(DB_NAME, DB_VERSION);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.createObjectStore(STORE_NAME);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+
+      const idbGet = async (key) => {
+        try {
+          const db = await openDB();
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readonly');
+            const store = tx.objectStore(STORE_NAME);
+            const req = store.get(key);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+        } catch {
+          return undefined;
+        }
+      };
+
+      const idbSet = async (key, value) => {
+        try {
+          const db = await openDB();
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            const req = store.put(value, key);
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
+          });
+        } catch {}
+      };
+
+      const normalizePackages = (list) =>
+        (Array.isArray(list) ? list : INITIAL_PACKAGES).map((p) => ({
+          ...p,
+          receivedDate: p.receivedDate || parseDateFromReceivedAt(p.receivedAt) || toIsoDate(),
+        }));
+
+      const generatePin = () => String(Math.floor(1000 + Math.random() * 9000));
+
+      const formatPhoneForWhatsApp = (phone) => {
+        const digits = (phone || '').replace(/\D/g, '');
+        if (!digits) return '';
+        return digits.startsWith('55') ? digits : `55${digits}`;
+      };
+
+      const triggerJsonDownload = (payload, filename) => {
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      };
+
+      function PortariaExpress() {
+        const [activeTab, setActiveTab] = useState('encomendas');
+        const [storageReady, setStorageReady] = useState(false);
+        const [packages, setPackages] = useState(INITIAL_PACKAGES);
+        const [residents, setResidents] = useState(INITIAL_RESIDENTS);
+
+        // Estados de Backup Automático (24h)
+        const [dailyBackups, setDailyBackups] = useState([]);
+        const [lastFileExportAt, setLastFileExportAt] = useState(null);
+        const [showHistoryModal, setShowHistoryModal] = useState(false);
+
+        const importInputRef = useRef(null);
+        const latestDataRef = useRef({ residents: INITIAL_RESIDENTS, packages: INITIAL_PACKAGES });
+
+        const [formData, setFormData] = useState({
+          apt: '',
+          block: '',
+          resident: '',
+          phone: '',
+          carrier: '',
+          barcode: '',
+        });
+        const [notification, setNotification] = useState('');
+
+        // Estados simplificados da aba Pesquisa: Nome, Data e Apartamento
+        const [searchName, setSearchName] = useState('');
+        const [searchDate, setSearchDate] = useState('');
+        const [searchApt, setSearchApt] = useState('');
+
+        // Estados de novo morador
+        const [newResident, setNewResident] = useState({ apt: '', block: 'A', name: '', phone: '' });
+
+        // Modal de validação de PIN na retirada
+        const [pickupModalPkg, setPickupModalPkg] = useState(null);
+        const [pinInput, setPinInput] = useState('');
+        const [pinError, setPinError] = useState('');
+
+        useEffect(() => {
+          latestDataRef.current = { residents, packages };
+        }, [residents, packages]);
+
+        const showToast = (msg) => {
+          setNotification(msg);
+          setTimeout(() => setNotification(''), 3500);
+        };
+
+        // Cria ou atualiza o backup automático do dia no IndexedDB
+        const saveDailySnapshot = async (resList, pkgList, existingBackups = null, silent = false) => {
+          const today = toIsoDate();
+          const nowIso = new Date().toISOString();
+          const current = Array.isArray(existingBackups)
+            ? existingBackups
+            : (await idbGet('daily_backups')) || [];
+
+          const snapshot = {
+            id: `bkp-${today}`,
+            date: today,
+            createdAt: nowIso,
+            label: new Date().toLocaleString('pt-BR'),
+            residentsCount: resList.length,
+            packagesCount: pkgList.length,
+            residents: resList,
+            packages: pkgList,
+          };
+
+          const filtered = current.filter((b) => b.date !== today);
+          const updated = [snapshot, ...filtered].slice(0, MAX_DAILY_BACKUPS);
+
+          setDailyBackups(updated);
+          await idbSet('daily_backups', updated);
+          await idbSet('last_auto_backup_at', nowIso);
+
+          if (!silent) {
+            showToast('Backup automático salvo!');
+          }
+          return updated;
+        };
+
+        // Carrega do IndexedDB na inicialização (com fallback para localStorage)
+        useEffect(() => {
+          let cancelled = false;
+          (async () => {
+            let savedPkgs = await idbGet('packages');
+            let savedRes = await idbGet('residents');
+            const savedBackups = (await idbGet('daily_backups')) || [];
+            const savedExportAt = (await idbGet('last_file_export_at')) || null;
+            const lastAutoAt = await idbGet('last_auto_backup_at');
+
+            if (savedPkgs === undefined) {
+              try {
+                const ls = localStorage.getItem('portaria_packages');
+                if (ls) savedPkgs = JSON.parse(ls);
+              } catch {}
+            }
+            if (savedRes === undefined) {
+              try {
+                const ls = localStorage.getItem('portaria_residents');
+                if (ls) savedRes = JSON.parse(ls);
+              } catch {}
+            }
+
+            if (cancelled) return;
+            const finalPkgs = Array.isArray(savedPkgs) ? normalizePackages(savedPkgs) : INITIAL_PACKAGES;
+            const finalRes = Array.isArray(savedRes) ? savedRes : INITIAL_RESIDENTS;
+
+            setPackages(finalPkgs);
+            setResidents(finalRes);
+            setDailyBackups(Array.isArray(savedBackups) ? savedBackups : []);
+            setLastFileExportAt(savedExportAt);
+            setStorageReady(true);
+
+            // Dispara backup automático se for um novo dia ou já tiver passado 24h
+            const today = toIsoDate();
+            const lastAutoTime = lastAutoAt ? new Date(lastAutoAt).getTime() : 0;
+            const hasTodayBackup = Array.isArray(savedBackups) && savedBackups.some((b) => b.date === today);
+            if (!hasTodayBackup || Date.now() - lastAutoTime >= DAY_MS) {
+              await saveDailySnapshot(finalRes, finalPkgs, savedBackups, true);
+            }
+          })();
+          return () => {
+            cancelled = true;
+          };
+        }, []);
+
+        // Verificação periódica enquanto o app estiver aberto (a cada 1 hora checa se completou 24h)
+        useEffect(() => {
+          if (!storageReady) return;
+          const timer = setInterval(async () => {
+            const lastAutoAt = await idbGet('last_auto_backup_at');
+            const lastAutoTime = lastAutoAt ? new Date(lastAutoAt).getTime() : 0;
+            const today = toIsoDate();
+            const savedBackups = (await idbGet('daily_backups')) || [];
+            const hasToday = savedBackups.some((b) => b.date === today);
+            if (!hasToday || Date.now() - lastAutoTime >= DAY_MS) {
+              await saveDailySnapshot(
+                latestDataRef.current.residents,
+                latestDataRef.current.packages,
+                savedBackups,
+                false
+              );
+            }
+          }, 60 * 60 * 1000);
+          return () => clearInterval(timer);
+        }, [storageReady]);
+
+        // Salva no IndexedDB (e espelha no localStorage) após carregar
+        useEffect(() => {
+          if (!storageReady) return;
+          idbSet('packages', packages);
+          try {
+            localStorage.setItem('portaria_packages', JSON.stringify(packages));
+          } catch {}
+        }, [packages, storageReady]);
+
+        useEffect(() => {
+          if (!storageReady) return;
+          idbSet('residents', residents);
+          try {
+            localStorage.setItem('portaria_residents', JSON.stringify(residents));
+          } catch {}
+        }, [residents, storageReady]);
+
+        const handleExportBackup = async () => {
+          const nowIso = new Date().toISOString();
+          const payload = {
+            app: 'PortariaExpress',
+            exportedAt: nowIso,
+            residents,
+            packages,
+          };
+          triggerJsonDownload(payload, `portaria-express-backup-${toIsoDate()}.json`);
+          setLastFileExportAt(nowIso);
+          await idbSet('last_file_export_at', nowIso);
+          showToast('Backup salvo na pasta Downloads.');
+        };
+
+        const handleImportBackup = async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          try {
+            const text = await file.text();
+            const data = JSON.parse(text);
+            if (!Array.isArray(data.residents) || !Array.isArray(data.packages)) {
+              showToast('Arquivo de backup inválido.');
+              return;
+            }
+            const normalizedPkgs = normalizePackages(data.packages);
+            setResidents(data.residents);
+            setPackages(normalizedPkgs);
+            await idbSet('residents', data.residents);
+            await idbSet('packages', normalizedPkgs);
+            showToast('Backup restaurado no IndexedDB!');
+          } catch {
+            showToast('Não foi possível ler o arquivo de backup.');
+          }
+        };
+
+        const handleRestoreSnapshot = async (snapshot) => {
+          const normalizedPkgs = normalizePackages(snapshot.packages);
+          setResidents(snapshot.residents || []);
+          setPackages(normalizedPkgs);
+          await idbSet('residents', snapshot.residents || []);
+          await idbSet('packages', normalizedPkgs);
+          setShowHistoryModal(false);
+          showToast(`Backup de ${snapshot.date} restaurado!`);
+        };
+
+        const handleDownloadSnapshot = (snapshot) => {
+          triggerJsonDownload(
+            {
+              app: 'PortariaExpress',
+              exportedAt: snapshot.createdAt,
+              residents: snapshot.residents,
+              packages: snapshot.packages,
+            },
+            `portaria-express-backup-${snapshot.date}.json`
+          );
+          showToast(`Arquivo de ${snapshot.date} baixado.`);
+        };
+
+        const needsDailyFileExport =
+          storageReady &&
+          (!lastFileExportAt || Date.now() - new Date(lastFileExportAt).getTime() >= DAY_MS);
+
+        const lastAutoLabel = dailyBackups[0]?.label || 'Ainda não gerado';
+
+        const findResidentPhone = (apt, block, name) => {
+          const match =
+            residents.find(
+              (r) =>
+                r.apt.toLowerCase() === (apt || '').trim().toLowerCase() &&
+                r.block.toLowerCase() === (block || '').trim().toLowerCase()
+            ) || residents.find((r) => r.name.toLowerCase() === (name || '').trim().toLowerCase());
+          return match ? match.phone : '';
+        };
+
+        const handleSelectResidentForPackage = (res) => {
+          setFormData({
+            apt: res.apt || '',
+            block: res.block || 'A',
+            resident: res.name || '',
+            phone: res.phone || '',
+            carrier: '',
+            barcode: '',
+          });
+          setActiveTab('registrar');
+          showToast(`Dados de ${res.name} carregados!`);
+        };
+
+        const handleRegisterPackage = (e) => {
+          e.preventDefault();
+          if (!formData.apt.trim() || !formData.resident.trim()) {
+            showToast('Preencha o apartamento e o nome do morador.');
+            return;
+          }
+          const resolvedPhone =
+            formData.phone.trim() ||
+            findResidentPhone(formData.apt, formData.block || 'A', formData.resident);
+
+          const now = new Date();
+          const newPkg = {
+            id: `pkg-${Date.now()}`,
+            apt: formData.apt.trim(),
+            block: formData.block.trim() || 'A',
+            resident: formData.resident.trim(),
+            phone: resolvedPhone,
+            carrier: formData.carrier.trim() || 'Não informada',
+            barcode: formData.barcode.trim(),
+            pin: generatePin(),
+            status: 'Pendente',
+            receivedAt: now.toLocaleString('pt-BR'),
+            receivedDate: toIsoDate(now),
+            pickedUpAt: null,
+          };
+          setPackages((prev) => [newPkg, ...prev]);
+          setFormData({ apt: '', block: '', resident: '', phone: '', carrier: '', barcode: '' });
+          setActiveTab('encomendas');
+          showToast(`Encomenda registrada! PIN gerado: ${newPkg.pin}`);
+        };
+
+        const sendPinViaWhatsApp = (pkg) => {
+          const barcodeLine = pkg.barcode ? `\nCódigo de barras: ${pkg.barcode}` : '';
+          const message = `Olá, ${pkg.resident}! Sua encomenda (${pkg.carrier}) para o Apto ${pkg.apt} • Bloco ${pkg.block} chegou na portaria.${barcodeLine}\n\nPara retirar, informe o PIN de segurança: *${pkg.pin}*`;
+          const waPhone = formatPhoneForWhatsApp(pkg.phone || findResidentPhone(pkg.apt, pkg.block, pkg.resident));
+          const url = waPhone
+            ? `https://wa.me/${waPhone}?text=${encodeURIComponent(message)}`
+            : `https://wa.me/?text=${encodeURIComponent(message)}`;
+          window.open(url, '_blank', 'noopener,noreferrer');
+        };
+
+        const copyPinMessage = async (pkg) => {
+          const barcodeText = pkg.barcode ? ` Cód. barras: ${pkg.barcode}.` : '';
+          const message = `Olá, ${pkg.resident}! Sua encomenda (${pkg.carrier}) para o Apto ${pkg.apt} • Bloco ${pkg.block} chegou na portaria.${barcodeText} PIN de retirada: ${pkg.pin}`;
+          try {
+            await navigator.clipboard.writeText(message);
+            showToast('Mensagem com PIN copiada!');
+          } catch {
+            showToast(`PIN da encomenda: ${pkg.pin}`);
+          }
+        };
+
+        const openPickupModal = (pkg) => {
+          setPickupModalPkg(pkg);
+          setPinInput('');
+          setPinError('');
+        };
+
+        const confirmPickup = (e) => {
+          e.preventDefault();
+          if (!pickupModalPkg) return;
+          if (pinInput.trim() !== String(pickupModalPkg.pin)) {
+            setPinError('PIN incorreto. Confira o código com o morador.');
+            return;
+          }
+          setPackages((prev) =>
+            prev.map((pkg) =>
+              pkg.id === pickupModalPkg.id
+                ? { ...pkg, status: 'Retirado', pickedUpAt: new Date().toLocaleString('pt-BR') }
+                : pkg
+            )
+          );
+          setPickupModalPkg(null);
+          setPinInput('');
+          setPinError('');
+          showToast('PIN confirmado! Encomenda marcada como retirada.');
+        };
+
+        const reopenPackage = (id) => {
+          setPackages((prev) =>
+            prev.map((pkg) =>
+              pkg.id === id ? { ...pkg, status: 'Pendente', pickedUpAt: null } : pkg
+            )
+          );
+          showToast('Encomenda reaberta como pendente.');
+        };
+
+        const deletePackage = (id) => {
+          setPackages((prev) => prev.filter((pkg) => pkg.id !== id));
+          showToast('Registro removido.');
+        };
+
+        const handleAddResident = (e) => {
+          e.preventDefault();
+          if (!newResident.apt.trim() || !newResident.name.trim()) return;
+          setResidents((prev) => [
+            ...prev,
+            {
+              id: `res-${Date.now()}`,
+              ...newResident,
+              apt: newResident.apt.trim(),
+              name: newResident.name.trim(),
+            },
+          ]);
+          setNewResident({ apt: '', block: 'A', name: '', phone: '' });
+          showToast('Morador cadastrado com sucesso!');
+        };
+
+        const clearSearchFilters = () => {
+          setSearchName('');
+          setSearchDate('');
+          setSearchApt('');
+        };
+
+        const normalizedName = searchName.trim().toLowerCase();
+        const normalizedApt = searchApt.trim().toLowerCase();
+
+        const filteredPackages = packages.filter((pkg) => {
+          const matchesName =
+            !normalizedName || (pkg.resident || '').toLowerCase().includes(normalizedName);
+
+          const aptLabel = `${pkg.apt || ''} ${pkg.block || ''}`.toLowerCase();
+          const matchesApt =
+            !normalizedApt ||
+            (pkg.apt || '').toLowerCase().includes(normalizedApt) ||
+            aptLabel.includes(normalizedApt);
+
+          const pkgDate = pkg.receivedDate || parseDateFromReceivedAt(pkg.receivedAt);
+          const matchesDate = !searchDate || pkgDate === searchDate;
+
+          return matchesName && matchesApt && matchesDate;
+        });
+
+        const filteredResidents = residents.filter((res) => {
+          const matchesName =
+            !normalizedName || (res.name || '').toLowerCase().includes(normalizedName);
+
+          const aptLabel = `${res.apt || ''} ${res.block || ''}`.toLowerCase();
+          const matchesApt =
+            !normalizedApt ||
+            (res.apt || '').toLowerCase().includes(normalizedApt) ||
+            aptLabel.includes(normalizedApt);
+
+          return matchesName && matchesApt;
+        });
+
+        const pendingCount = packages.filter((p) => p.status === 'Pendente').length;
+
+        const renderPackageCard = (pkg) => (
+          <div
+            key={pkg.id}
+            className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col gap-3 shadow-sm"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-indigo-700 text-base">
+                    Apto {pkg.apt} • Bloco {pkg.block}
+                  </span>
+                  <span
+                    className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
+                      pkg.status === 'Pendente'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {pkg.status}
+                  </span>
+                  {pkg.pin && (
+                    <span className="text-xs font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-md">
+                      PIN: {pkg.pin}
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm font-medium text-slate-800 mt-1">{pkg.resident}</p>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Transportadora: {pkg.carrier} • Recebido em: {pkg.receivedAt}
+                  {pkg.pickedUpAt ? ` • Retirado em: ${pkg.pickedUpAt}` : ''}
+                </p>
+                {pkg.barcode && (
+                  <p className="text-xs font-mono text-slate-600 mt-1">
+                    Cód. de barras: {pkg.barcode}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {pkg.status === 'Pendente' && (
+                  <>
+                    <button
+                      onClick={() => sendPinViaWhatsApp(pkg)}
+                      className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 text-white transition"
+                    >
+                      Enviar PIN (WhatsApp)
+                    </button>
+                    <button
+                      onClick={() => copyPinMessage(pkg)}
+                      className="text-xs font-medium px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
+                    >
+                      Copiar
+                    </button>
+                    <button
+                      onClick={() => openPickupModal(pkg)}
+                      className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 transition"
+                    >
+                      Confirmar Retirada
+                    </button>
+                  </>
+                )}
+                {pkg.status === 'Retirado' && (
+                  <button
+                    onClick={() => reopenPackage(pkg.id)}
+                    className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
+                  >
+                    Reabrir
+                  </button>
+                )}
+                <button
+                  onClick={() => deletePackage(pkg.id)}
+                  className="text-xs font-medium px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 transition"
+                >
+                  Excluir
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+
+        return (
+          <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-16">
+            {/* Cabeçalho */}
+            <header className="bg-indigo-700 text-white shadow-md">
+              <div className="max-w-4xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-bold tracking-tight">Portaria Express</h1>
+                  <p className="text-xs text-indigo-200">
+                    Auto-backup 24h: {lastAutoLabel} • {pendingCount}{' '}
+                    {pendingCount === 1 ? 'pendente' : 'pendentes'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowHistoryModal(true)}
+                    className="bg-white/15 hover:bg-white/25 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                  >
+                    Histórico ({dailyBackups.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                  >
+                    Exportar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importInputRef.current?.click()}
+                    className="bg-white/15 hover:bg-white/25 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                  >
+                    Importar
+                  </button>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={handleImportBackup}
+                    className="hidden"
+                  />
+                </div>
+              </div>
+            </header>
+
+            {/* Aviso diário para salvar o arquivo .json em Downloads */}
+            {needsDailyFileExport && (
+              <div className="bg-amber-50 border-b border-amber-200">
+                <div className="max-w-4xl mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                  <span>
+                    Backup interno automático ativo. Já faz mais de 24h desde a última cópia na pasta{' '}
+                    <strong>Downloads</strong>.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="bg-amber-600 hover:bg-amber-700 text-white font-semibold px-3 py-1 rounded-md transition"
+                  >
+                    Salvar agora (.json)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Notificação Toast */}
+            {notification && (
+              <div className="fixed bottom-4 right-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-lg shadow-lg text-sm">
+                {notification}
+              </div>
+            )}
+
+            {/* Modal de Histórico de Backups Automáticos (últimos 14 dias) */}
+            {showHistoryModal && (
+              <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+                <div className="bg-white rounded-2xl shadow-xl max-w-lg w-full p-5 space-y-4 max-h-[85vh] flex flex-col">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-800">Backups Automáticos (24h)</h3>
+                      <p className="text-xs text-slate-500">
+                        Salvos no IndexedDB (últimos {MAX_DAILY_BACKUPS} dias).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowHistoryModal(false)}
+                      className="text-slate-400 hover:text-slate-600 text-xl leading-none px-2"
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => saveDailySnapshot(residents, packages, dailyBackups, false)}
+                      className="text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3 py-1.5 rounded-lg transition"
+                    >
+                      + Atualizar backup de hoje agora
+                    </button>
+                  </div>
+
+                  <div className="overflow-y-auto space-y-2 flex-1 pr-1">
+                    {dailyBackups.length === 0 ? (
+                      <p className="text-sm text-slate-500 text-center py-6">
+                        Nenhum backup automático registrado ainda.
+                      </p>
+                    ) : (
+                      dailyBackups.map((bkp) => (
+                        <div
+                          key={bkp.id}
+                          className="border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div>
+                            <div className="text-sm font-semibold text-slate-800">{bkp.date}</div>
+                            <div className="text-xs text-slate-500">
+                              {bkp.label} • {bkp.residentsCount} moradores • {bkp.packagesCount}{' '}
+                              encomendas
+                            </div>
+                          </div>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadSnapshot(bkp)}
+                              className="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
+                            >
+                              Baixar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreSnapshot(bkp)}
+                              className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition"
+                            >
+                              Restaurar
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowHistoryModal(false)}
+                    className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium py-2 rounded-lg transition"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Modal de Validação do PIN na Retirada */}
+            {pickupModalPkg && (
+              <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+                <form
+                  onSubmit={confirmPickup}
+                  className="bg-white rounded-2xl shadow-xl max-w-sm w-full p-6 space-y-4"
+                >
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-800">Confirmar Retirada</h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Apto {pickupModalPkg.apt} • Bloco {pickupModalPkg.block} — {pickupModalPkg.resident}
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Digite o PIN informado pelo morador
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      autoFocus
+                      value={pinInput}
+                      onChange={(e) => {
+                        setPinInput(e.target.value.replace(/\D/g, ''));
+                        setPinError('');
+                      }}
+                      placeholder="Ex: 4829"
+                      className="w-full text-center tracking-widest text-2xl font-bold border border-slate-300 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                    {pinError && <p className="text-xs text-red-600 mt-2">{pinError}</p>}
+                  </div>
+
+                  <div className="flex gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setPickupModalPkg(null)}
+                      className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium py-2.5 rounded-lg transition"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold py-2.5 rounded-lg transition"
+                    >
+                      Confirmar
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* Navegação por abas */}
+            <nav className="bg-white border-b border-slate-200 sticky top-0 z-10">
+              <div className="max-w-4xl mx-auto px-4 flex gap-1 overflow-x-auto">
+                {[
+                  { id: 'encomendas', label: 'Encomendas' },
+                  { id: 'pesquisa', label: 'Pesquisa' },
+                  { id: 'registrar', label: 'Registrar Encomenda' },
+                  { id: 'moradores', label: 'Moradores' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`py-3 px-4 text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
+                      activeTab === tab.id
+                        ? 'border-indigo-600 text-indigo-700'
+                        : 'border-transparent text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </nav>
+
+            {/* Conteúdo Principal */}
+            <main className="max-w-4xl mx-auto px-4 py-6">
+              {/* ABA: ENCOMENDAS */}
+              {activeTab === 'encomendas' && (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-semibold text-slate-800">Encomendas Registradas</h2>
+                    <button
+                      onClick={() => setActiveTab('registrar')}
+                      className="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                    >
+                      + Nova Encomenda
+                    </button>
+                  </div>
+
+                  {packages.length === 0 ? (
+                    <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center text-slate-500 text-sm">
+                      Nenhuma encomenda registrada ainda.
+                    </div>
+                  ) : (
+                    <div className="grid gap-3">{packages.map(renderPackageCard)}</div>
+                  )}
+                </section>
+              )}
+
+              {/* ABA: PESQUISA (SIMPLIFICADA: NOME, DATA, APARTAMENTO) */}
+              {activeTab === 'pesquisa' && (
+                <section className="space-y-6">
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-semibold text-slate-800">Pesquisa Rápida</h2>
+                      <button
+                        type="button"
+                        onClick={clearSearchFilters}
+                        className="text-xs font-medium text-indigo-600 hover:text-indigo-800"
+                      >
+                        Limpar
+                      </button>
+                    </div>
+
+                    <div className="grid sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Nome</label>
+                        <input
+                          type="text"
+                          value={searchName}
+                          onChange={(e) => setSearchName(e.target.value)}
+                          placeholder="Ex: Ana Carolina"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Apartamento</label>
+                        <input
+                          type="text"
+                          value={searchApt}
+                          onChange={(e) => setSearchApt(e.target.value)}
+                          placeholder="Ex: 101 ou 101 A"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Data</label>
+                        <input
+                          type="date"
+                          value={searchDate}
+                          onChange={(e) => setSearchDate(e.target.value)}
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Resultados de Encomendas */}
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-slate-700">
+                      Encomendas ({filteredPackages.length})
+                    </h3>
+                    {filteredPackages.length === 0 ? (
+                      <div className="bg-white border border-dashed border-slate-300 rounded-xl p-6 text-center text-slate-500 text-sm">
+                        Nenhuma encomenda encontrada.
+                      </div>
+                    ) : (
+                      <div className="grid gap-3">{filteredPackages.map(renderPackageCard)}</div>
+                    )}
+                  </div>
+
+                  {/* Resultados de Moradores */}
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-slate-700">
+                      Moradores ({filteredResidents.length})
+                    </h3>
+                    {filteredResidents.length === 0 ? (
+                      <div className="bg-white border border-dashed border-slate-300 rounded-xl p-6 text-center text-slate-500 text-sm">
+                        Nenhum morador encontrado.
+                      </div>
+                    ) : (
+                      <div className="grid sm:grid-cols-2 gap-3">
+                        {filteredResidents.map((res) => (
+                          <button
+                            key={res.id}
+                            type="button"
+                            onClick={() => handleSelectResidentForPackage(res)}
+                            className="text-left bg-white border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 rounded-xl p-4 shadow-sm transition group"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-indigo-700">
+                                Apto {res.apt} • Bloco {res.block}
+                              </span>
+                              <span className="text-xs font-medium text-indigo-600 opacity-0 group-hover:opacity-100 transition">
+                                + Encomenda
+                              </span>
+                            </div>
+                            <div className="text-sm font-medium text-slate-800 mt-1">{res.name}</div>
+                            <div className="text-xs text-slate-500 mt-0.5">{res.phone}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* ABA: REGISTRAR ENCOMENDA (MANUAL) */}
+              {activeTab === 'registrar' && (
+                <section className="max-w-xl mx-auto">
+                  <form
+                    onSubmit={handleRegisterPackage}
+                    className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4"
+                  >
+                    <div>
+                      <h2 className="text-lg font-semibold text-slate-800">Registrar Nova Encomenda</h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Clique em um morador na aba Moradores para preencher automático ou digite abaixo.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Apartamento *</label>
+                        <input
+                          type="text"
+                          value={formData.apt}
+                          onChange={(e) => setFormData({ ...formData, apt: e.target.value })}
+                          placeholder="Ex: 101"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Bloco / Torre</label>
+                        <input
+                          type="text"
+                          value={formData.block}
+                          onChange={(e) => setFormData({ ...formData, block: e.target.value })}
+                          placeholder="Ex: A"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Nome do Morador *</label>
+                      <input
+                        type="text"
+                        value={formData.resident}
+                        onChange={(e) => setFormData({ ...formData, resident: e.target.value })}
+                        placeholder="Nome completo"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Código de Barras da Encomenda
+                      </label>
+                      <input
+                        type="text"
+                        value={formData.barcode}
+                        onChange={(e) => setFormData({ ...formData, barcode: e.target.value })}
+                        placeholder="Digite ou bipe o código de barras"
+                        className="w-full font-mono border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        WhatsApp do Morador (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        value={formData.phone}
+                        onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                        placeholder="(91) 99999-9999"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">Transportadora</label>
+                      <input
+                        type="text"
+                        value={formData.carrier}
+                        onChange={(e) => setFormData({ ...formData, carrier: e.target.value })}
+                        placeholder="Ex: Mercado Livre, Amazon..."
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold py-2.5 rounded-lg transition"
+                    >
+                      Registrar Encomenda e Gerar PIN
+                    </button>
+                  </form>
+                </section>
+              )}
+
+              {/* ABA: MORADORES (CADASTRO RÁPIDO + CLIQUE PARA ENCOMENDA) */}
+              {activeTab === 'moradores' && (
+                <section className="space-y-6">
+                  <form
+                    onSubmit={handleAddResident}
+                    className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3"
+                  >
+                    <h2 className="text-base font-semibold text-slate-800">Cadastrar Novo Morador</h2>
+                    <div className="grid sm:grid-cols-4 gap-3 items-end">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Apartamento *</label>
+                        <input
+                          type="text"
+                          value={newResident.apt}
+                          onChange={(e) => setNewResident({ ...newResident, apt: e.target.value })}
+                          placeholder="Ex: 502"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Bloco</label>
+                        <input
+                          type="text"
+                          value={newResident.block}
+                          onChange={(e) => setNewResident({ ...newResident, block: e.target.value })}
+                          placeholder="A"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Nome do Morador *</label>
+                        <input
+                          type="text"
+                          value={newResident.name}
+                          onChange={(e) => setNewResident({ ...newResident, name: e.target.value })}
+                          placeholder="Nome completo"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label className="block text-xs font-medium text-slate-600 mb-1">Telefone / WhatsApp</label>
+                        <input
+                          type="text"
+                          value={newResident.phone}
+                          onChange={(e) => setNewResident({ ...newResident, phone: e.target.value })}
+                          placeholder="(91) 99999-9999"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium py-2 px-4 rounded-lg transition"
+                      >
+                        Salvar Morador
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-semibold text-slate-700">
+                      Moradores cadastrados ({residents.length}) — clique para registrar encomenda
+                    </h3>
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      {residents.map((res) => (
+                        <button
+                          key={res.id}
+                          type="button"
+                          onClick={() => handleSelectResidentForPackage(res)}
+                          className="text-left bg-white border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 rounded-xl p-4 shadow-sm transition group"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-indigo-700">
+                              Apto {res.apt} • Bloco {res.block}
+                            </span>
+                            <span className="text-xs font-medium text-indigo-600 opacity-0 group-hover:opacity-100 transition">
+                              + Encomenda
+                            </span>
+                          </div>
+                          <div className="text-sm font-medium text-slate-800 mt-1">{res.name}</div>
+                          <div className="text-xs text-slate-500 mt-0.5">{res.phone}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )}
+            </main>
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<PortariaExpress />);
+    </script>
+  </body>
+</html>
