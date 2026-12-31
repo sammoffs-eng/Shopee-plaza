@@ -994,6 +994,37 @@
           );
         };
 
+        // Abre o WhatsApp com a confirmação de retirada; o usuário conclui o envio.
+        const sendPickupConfirmationViaWhatsApp = (group, collectorName, pickedUpAt) => {
+          const lead = group.items[0];
+          // Algumas encomendas antigas podem não ter telefone salvo nelas: consulte o cadastro.
+          const savedPhone = lead.phone || findResidentPhone(lead.apt, lead.block, lead.resident);
+          const digits = String(savedPhone || '').replace(/\D/g, '');
+          const localDigits = digits.startsWith('55') && digits.length > 11 ? digits.slice(2) : digits;
+
+          if (!/^\d{10,11}$/.test(localDigits)) {
+            showToast('Retirada registrada, mas não encontrei um WhatsApp válido para esse morador. Confira o telefone no cadastro.', 'error');
+            return false;
+          }
+
+          const waPhone = `55${localDigits}`;
+          const total = group.items.length;
+          const message = [
+            '*CONFIRMAÇÃO DE RETIRADA*',
+            '',
+            `Olá, ${lead.resident}!`,
+            total > 1 ? `As ${total} encomendas foram retiradas na portaria.` : 'Sua encomenda foi retirada na portaria.',
+            `*Retirado por:* ${collectorName}`,
+            `*Data e horário:* ${pickedUpAt}`,
+            `Apto ${lead.apt} • Bloco ${lead.block}`,
+          ].join('\n');
+
+          const url = `https://wa.me/${waPhone}?text=${encodeURIComponent(message)}`;
+          // A navegação no mesmo contexto permite ao WebView Android encaminhar wa.me ao WhatsApp.
+          window.location.assign(url);
+          return true;
+        };
+
         const openPickupGroupModal = (group) => {
           setPickupGroup(group);
           setPinInput('');
@@ -1015,23 +1046,24 @@
           }
           const pickedUpAt = new Date().toLocaleString('pt-BR');
           const targetIds = new Set(pickupGroup.items.map((p) => p.id));
-          setPackages((prev) =>
-            prev.map((pkg) =>
-              targetIds.has(pkg.id)
-                ? { ...pkg, status: 'Retirado', pickedUpAt, pickedUpBy: collectorName }
-                : pkg
-            )
+          const updatedPackages = packages.map((pkg) =>
+            targetIds.has(pkg.id)
+              ? { ...pkg, status: 'Retirado', pickedUpAt, pickedUpBy: collectorName }
+              : pkg
           );
-          const count = pickupGroup.items.length;
+          // Persistir antes de abrir outro app, inclusive no fallback local.
+          try { localStorage.setItem('portaria_packages', JSON.stringify(updatedPackages)); } catch {}
+          idbSet('packages', updatedPackages);
+          setPackages(updatedPackages);
+          // Chamado apenas depois da validação do PIN e sem expor o PIN na mensagem.
+          const openedWhatsApp = sendPickupConfirmationViaWhatsApp(pickupGroup, collectorName, pickedUpAt);
           setPickupGroup(null);
           setPinInput('');
           setPickedUpByInput('');
           setPinError('');
-          showToast(
-            count > 1
-              ? `PIN confirmado! Baixa em ${count} encomendas por ${collectorName}.`
-              : `PIN confirmado! Retirado por ${collectorName}.`
-          );
+          if (openedWhatsApp) {
+            showToast('Retirada registrada. Confirme o envio da mensagem no WhatsApp.');
+          }
         };
 
         const reopenGroup = (group) => {
@@ -1141,7 +1173,7 @@
           for (const pkg of list) {
             const key =
               pkg.status === 'Pendente' && pkg.pin
-                ? `pending-pin:${pkg.pin}`
+                ? (pkg.batchId ? `pending-batch:${pkg.batchId}` : `single-${pkg.id}`)
                 : pkg.batchId && pkg.status === 'Retirado'
                 ? `picked-${pkg.batchId}-${pkg.pickedUpAt || ''}-${pkg.pickedUpBy || ''}`
                 : `single-${pkg.id}`;
@@ -1251,13 +1283,22 @@
                       </button>
                     </>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => reopenGroup(group)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
-                    >
-                      Reabrir
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => sendPickupConfirmationViaWhatsApp(group, group.pickedUpBy || 'Não informado', group.pickedUpAt || 'Não informado')}
+                        className="text-sm font-bold px-3 py-2 rounded-lg bg-green-600 hover:bg-green-700 text-white transition"
+                      >
+                        Enviar confirmação (WhatsApp)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => reopenGroup(group)}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
+                      >
+                        Reabrir
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -3055,6 +3096,37 @@
           );
         };
 
+        // Abre o WhatsApp com a confirmação de retirada; o usuário conclui o envio.
+        const sendPickupConfirmationViaWhatsApp = (group, collectorName, pickedUpAt) => {
+          const lead = group.items[0];
+          // Algumas encomendas antigas podem não ter telefone salvo nelas: consulte o cadastro.
+          const savedPhone = lead.phone || findResidentPhone(lead.apt, lead.block, lead.resident);
+          const digits = String(savedPhone || '').replace(/\D/g, '');
+          const localDigits = digits.startsWith('55') && digits.length > 11 ? digits.slice(2) : digits;
+
+          if (!/^\d{10,11}$/.test(localDigits)) {
+            showToast('Retirada registrada, mas não encontrei um WhatsApp válido para esse morador. Confira o telefone no cadastro.', 'error');
+            return false;
+          }
+
+          const waPhone = `55${localDigits}`;
+          const total = group.items.length;
+          const message = [
+            '*CONFIRMAÇÃO DE RETIRADA*',
+            '',
+            `Olá, ${lead.resident}!`,
+            total > 1 ? `As ${total} encomendas foram retiradas na portaria.` : 'Sua encomenda foi retirada na portaria.',
+            `*Retirado por:* ${collectorName}`,
+            `*Data e horário:* ${pickedUpAt}`,
+            `Apto ${lead.apt} • Bloco ${lead.block}`,
+          ].join('\n');
+
+          const url = `https://wa.me/${waPhone}?text=${encodeURIComponent(message)}`;
+          // A navegação no mesmo contexto permite ao WebView Android encaminhar wa.me ao WhatsApp.
+          window.location.assign(url);
+          return true;
+        };
+
         const openPickupGroupModal = (group) => {
           setPickupGroup(group);
           setPinInput('');
@@ -3076,23 +3148,24 @@
           }
           const pickedUpAt = new Date().toLocaleString('pt-BR');
           const targetIds = new Set(pickupGroup.items.map((p) => p.id));
-          setPackages((prev) =>
-            prev.map((pkg) =>
-              targetIds.has(pkg.id)
-                ? { ...pkg, status: 'Retirado', pickedUpAt, pickedUpBy: collectorName }
-                : pkg
-            )
+          const updatedPackages = packages.map((pkg) =>
+            targetIds.has(pkg.id)
+              ? { ...pkg, status: 'Retirado', pickedUpAt, pickedUpBy: collectorName }
+              : pkg
           );
-          const count = pickupGroup.items.length;
+          // Persistir antes de abrir outro app, inclusive no fallback local.
+          try { localStorage.setItem('portaria_packages', JSON.stringify(updatedPackages)); } catch {}
+          idbSet('packages', updatedPackages);
+          setPackages(updatedPackages);
+          // Chamado apenas depois da validação do PIN e sem expor o PIN na mensagem.
+          const openedWhatsApp = sendPickupConfirmationViaWhatsApp(pickupGroup, collectorName, pickedUpAt);
           setPickupGroup(null);
           setPinInput('');
           setPickedUpByInput('');
           setPinError('');
-          showToast(
-            count > 1
-              ? `PIN confirmado! Baixa em ${count} encomendas por ${collectorName}.`
-              : `PIN confirmado! Retirado por ${collectorName}.`
-          );
+          if (openedWhatsApp) {
+            showToast('Retirada registrada. Confirme o envio da mensagem no WhatsApp.');
+          }
         };
 
         const reopenGroup = (group) => {
@@ -3202,7 +3275,7 @@
           for (const pkg of list) {
             const key =
               pkg.status === 'Pendente' && pkg.pin
-                ? `pending-pin:${pkg.pin}`
+                ? (pkg.batchId ? `pending-batch:${pkg.batchId}` : `single-${pkg.id}`)
                 : pkg.batchId && pkg.status === 'Retirado'
                 ? `picked-${pkg.batchId}-${pkg.pickedUpAt || ''}-${pkg.pickedUpBy || ''}`
                 : `single-${pkg.id}`;
@@ -3312,13 +3385,22 @@
                       </button>
                     </>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => reopenGroup(group)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
-                    >
-                      Reabrir
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => sendPickupConfirmationViaWhatsApp(group, group.pickedUpBy || 'Não informado', group.pickedUpAt || 'Não informado')}
+                        className="text-sm font-bold px-3 py-2 rounded-lg bg-green-600 hover:bg-green-700 text-white transition"
+                      >
+                        Enviar confirmação (WhatsApp)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => reopenGroup(group)}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100 transition"
+                      >
+                        Reabrir
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
