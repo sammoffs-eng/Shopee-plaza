@@ -161,6 +161,27 @@
           return undefined;
         }
       };
+      const idbGetMany = async (keys) => {
+        try {
+          const db = await openDB();
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readonly');
+            const store = tx.objectStore(STORE_NAME);
+            const values = {};
+            for (const key of keys) {
+              const req = store.get(key);
+              req.onsuccess = () => { values[key] = req.result; };
+              req.onerror = () => reject(req.error);
+            }
+            tx.oncomplete = () => resolve(values);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('Leitura do IndexedDB interrompida'));
+          });
+        } catch {
+          return Object.fromEntries(keys.map((key) => [key, undefined]));
+        }
+      };
+
 
       const idbSet = async (key, value) => {
         try {
@@ -596,13 +617,12 @@
 
         useEffect(() => {
           let cancelled = false;
+          let postLoadTimer = null;
           (async () => {
-            let savedPkgs = await idbGet('packages');
-            let savedRes = await idbGet('residents');
-            let savedStores = await idbGet('stores');
-            const savedBackups = (await idbGet('daily_backups')) || [];
-            const savedExportAt = (await idbGet('last_file_export_at')) || null;
-            const lastAutoAt = await idbGet('last_auto_backup_at');
+            const coreData = await idbGetMany(['packages', 'residents', 'stores']);
+            let savedPkgs = coreData.packages;
+            let savedRes = coreData.residents;
+            let savedStores = coreData.stores;
 
             if (savedPkgs === undefined) {
               try {
@@ -634,21 +654,37 @@
             setPackages(finalPkgs);
             setResidents(finalRes);
             setStores(finalStores);
-            setDailyBackups(Array.isArray(savedBackups) ? savedBackups : []);
-            setLastFileExportAt(savedExportAt);
             setStorageReady(true);
 
-            const today = toIsoDate();
-            const lastAutoTime = lastAutoAt ? new Date(lastAutoAt).getTime() : 0;
-            const hasTodayBackup = Array.isArray(savedBackups) && savedBackups.some((b) => b.date === today);
-            if (!hasTodayBackup || Date.now() - lastAutoTime >= DAY_MS) {
-              await saveDailySnapshot(finalRes, finalPkgs, finalStores, savedBackups, true);
+            // Backups e metadados são carregados depois que a interface principal já apareceu.
+            postLoadTimer = setTimeout(async () => {
+              try {
+                const metadata = await idbGetMany(['daily_backups', 'last_file_export_at', 'last_auto_backup_at']);
+                if (cancelled) return;
+                const savedBackups = Array.isArray(metadata.daily_backups) ? metadata.daily_backups : [];
+                setDailyBackups(savedBackups);
+                setLastFileExportAt(metadata.last_file_export_at || null);
+                const today = toIsoDate();
+                const lastAutoTime = metadata.last_auto_backup_at
+                  ? new Date(metadata.last_auto_backup_at).getTime()
+                  : 0;
+                const hasTodayBackup = savedBackups.some((b) => b.date === today);
+                if (!hasTodayBackup || Date.now() - lastAutoTime >= DAY_MS) {
+                  saveDailySnapshot(finalRes, finalPkgs, finalStores, savedBackups, true).catch(() => {});
+                }
+              } catch {}
+            }, 0);
+          })().catch(() => {
+            if (!cancelled) {
+                setStorageReady(true);
             }
-          })();
+          });
           return () => {
             cancelled = true;
+            if (postLoadTimer !== null) clearTimeout(postLoadTimer);
           };
         }, []);
+
 
         useEffect(() => {
           if (!storageReady) return;
@@ -1274,7 +1310,8 @@
           return Array.from(map.values());
         };
 
-        const groupedPackages = groupPackages(packages);
+        // Tela principal: exibe somente encomendas ainda pendentes. Retiradas permanecem no histórico/pesquisa.
+        const groupedPackages = groupPackages(packages.filter((pkg) => pkg.status === 'Pendente'));
         const groupedFilteredPackages = groupPackages(filteredPackages);
 
         const filteredResidents = residents.filter((res) => {
@@ -2345,6 +2382,27 @@
           return undefined;
         }
       };
+      const idbGetMany = async (keys) => {
+        try {
+          const db = await openDB();
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readonly');
+            const store = tx.objectStore(STORE_NAME);
+            const values = {};
+            for (const key of keys) {
+              const req = store.get(key);
+              req.onsuccess = () => { values[key] = req.result; };
+              req.onerror = () => reject(req.error);
+            }
+            tx.oncomplete = () => resolve(values);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('Leitura do IndexedDB interrompida'));
+          });
+        } catch {
+          return Object.fromEntries(keys.map((key) => [key, undefined]));
+        }
+      };
+
 
       const idbSet = async (key, value) => {
         try {
@@ -2781,13 +2839,12 @@
 
         useEffect(() => {
           let cancelled = false;
+          let postLoadTimer = null;
           (async () => {
-            let savedPkgs = await idbGet('packages');
-            let savedRes = await idbGet('residents');
-            let savedStores = await idbGet('stores');
-            const savedBackups = (await idbGet('daily_backups')) || [];
-            const savedExportAt = (await idbGet('last_file_export_at')) || null;
-            const lastAutoAt = await idbGet('last_auto_backup_at');
+            const coreData = await idbGetMany(['packages', 'residents', 'stores']);
+            let savedPkgs = coreData.packages;
+            let savedRes = coreData.residents;
+            let savedStores = coreData.stores;
 
             if (savedPkgs === undefined) {
               try {
@@ -2819,21 +2876,37 @@
             setPackages(finalPkgs);
             setResidents(finalRes);
             setStores(finalStores);
-            setDailyBackups(Array.isArray(savedBackups) ? savedBackups : []);
-            setLastFileExportAt(savedExportAt);
             setStorageReady(true);
 
-            const today = toIsoDate();
-            const lastAutoTime = lastAutoAt ? new Date(lastAutoAt).getTime() : 0;
-            const hasTodayBackup = Array.isArray(savedBackups) && savedBackups.some((b) => b.date === today);
-            if (!hasTodayBackup || Date.now() - lastAutoTime >= DAY_MS) {
-              await saveDailySnapshot(finalRes, finalPkgs, finalStores, savedBackups, true);
+            // Backups e metadados são carregados depois que a interface principal já apareceu.
+            postLoadTimer = setTimeout(async () => {
+              try {
+                const metadata = await idbGetMany(['daily_backups', 'last_file_export_at', 'last_auto_backup_at']);
+                if (cancelled) return;
+                const savedBackups = Array.isArray(metadata.daily_backups) ? metadata.daily_backups : [];
+                setDailyBackups(savedBackups);
+                setLastFileExportAt(metadata.last_file_export_at || null);
+                const today = toIsoDate();
+                const lastAutoTime = metadata.last_auto_backup_at
+                  ? new Date(metadata.last_auto_backup_at).getTime()
+                  : 0;
+                const hasTodayBackup = savedBackups.some((b) => b.date === today);
+                if (!hasTodayBackup || Date.now() - lastAutoTime >= DAY_MS) {
+                  saveDailySnapshot(finalRes, finalPkgs, finalStores, savedBackups, true).catch(() => {});
+                }
+              } catch {}
+            }, 0);
+          })().catch(() => {
+            if (!cancelled) {
+                setStorageReady(true);
             }
-          })();
+          });
           return () => {
             cancelled = true;
+            if (postLoadTimer !== null) clearTimeout(postLoadTimer);
           };
         }, []);
+
 
         useEffect(() => {
           if (!storageReady) return;
@@ -3459,7 +3532,8 @@
           return Array.from(map.values());
         };
 
-        const groupedPackages = groupPackages(packages);
+        // Tela principal: exibe somente encomendas ainda pendentes. Retiradas permanecem no histórico/pesquisa.
+        const groupedPackages = groupPackages(packages.filter((pkg) => pkg.status === 'Pendente'));
         const groupedFilteredPackages = groupPackages(filteredPackages);
 
         const filteredResidents = residents.filter((res) => {
