@@ -861,20 +861,37 @@
         };
 
         const handleResidentFieldChange = (value) => {
-          const exactMatch = residents.find(
-            (r) => r.name.trim().toLowerCase() === value.trim().toLowerCase()
+          const normalizedName = value.trim().toLowerCase();
+          const apt = String(formData.apt || '').trim().toLowerCase();
+          const block = String(formData.block || '').trim().toLowerCase();
+          let candidates = residents.filter(
+            (r) => String(r.name || '').trim().toLowerCase() === normalizedName
           );
+          if (apt) candidates = candidates.filter((r) => String(r.apt || '').trim().toLowerCase() === apt);
+          if (block) candidates = candidates.filter((r) => String(r.block || '').trim().toLowerCase() === block);
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
+
           if (exactMatch) {
             setFormData((prev) => ({
               ...prev,
               apt: exactMatch.apt || prev.apt,
               block: exactMatch.block || prev.block,
               resident: exactMatch.name,
-              phone: exactMatch.phone || prev.phone,
+              phone: exactMatch.phone || '',
             }));
           } else {
-            setFormData((prev) => ({ ...prev, resident: value }));
+            setFormData((prev) => ({ ...prev, resident: value, phone: '' }));
           }
+        };
+
+        const getResidentsForCurrentApartment = (aptValue = formData.apt, blockValue = formData.block) => {
+          const apt = String(aptValue || '').trim().toLowerCase();
+          const block = String(blockValue || '').trim().toLowerCase();
+          if (!apt) return [];
+          return residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === apt &&
+            (!block || String(r.block || '').trim().toLowerCase() === block)
+          );
         };
 
         const handleAptFieldChange = (value) => {
@@ -884,39 +901,35 @@
             return;
           }
 
-          const aptMatches = residents.filter(
-            (r) => String(r.apt || '').trim().toLowerCase() === normalizedApt
+          const block = String(formData.block || '').trim().toLowerCase();
+          const candidates = residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === normalizedApt &&
+            (!block || String(r.block || '').trim().toLowerCase() === block)
           );
-          const currentBlock = String(formData.block || '').trim().toLowerCase();
-          const exactMatch = currentBlock
-            ? aptMatches.find((r) => String(r.block || '').trim().toLowerCase() === currentBlock)
-            : aptMatches.length === 1 ? aptMatches[0] : null;
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
 
-          if (exactMatch) {
-            setFormData((prev) => ({
-              ...prev,
-              apt: value,
-              block: exactMatch.block || prev.block,
-              resident: exactMatch.name || '',
-              phone: exactMatch.phone || '',
-            }));
-          } else {
-            setFormData((prev) => ({ ...prev, apt: value, resident: '', phone: '' }));
-          }
+          setFormData((prev) => ({
+            ...prev,
+            apt: value,
+            block: exactMatch?.block || prev.block,
+            resident: exactMatch?.name || '',
+            phone: exactMatch?.phone || '',
+          }));
         };
 
         const handleBlockFieldChange = (value) => {
           const apt = String(formData.apt || '').trim().toLowerCase();
           const block = value.trim().toLowerCase();
-          const exactMatch = residents.find(
-            (r) => String(r.apt || '').trim().toLowerCase() === apt &&
-              String(r.block || '').trim().toLowerCase() === block
+          const candidates = residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === apt &&
+            String(r.block || '').trim().toLowerCase() === block
           );
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
           setFormData((prev) => ({
             ...prev,
             block: value,
-            resident: exactMatch ? exactMatch.name || '' : '',
-            phone: exactMatch ? exactMatch.phone || '' : '',
+            resident: exactMatch?.name || '',
+            phone: exactMatch?.phone || '',
           }));
         };
 
@@ -927,7 +940,8 @@
           const phone = String(residentData.phone || '').trim();
           const index = residents.findIndex(
             (r) => String(r.apt || '').trim().toLowerCase() === apt.toLowerCase() &&
-              String(r.block || '').trim().toLowerCase() === block.toLowerCase()
+              String(r.block || '').trim().toLowerCase() === block.toLowerCase() &&
+              String(r.name || '').trim().toLowerCase() === name.toLowerCase()
           );
           const updatedResidents = index < 0
             ? [...residents, { id: `res-${Date.now()}`, apt, block, name, phone }]
@@ -1053,11 +1067,22 @@
 
           const waPhone = `55${localDigits}`;
           const total = group.items.length;
+          const itemCodes = group.items
+            .map((item, index) => {
+              const code = String(item.barcode || '').trim();
+              const store = item.carrier ? ` (${item.carrier})` : '';
+              return `${index + 1}. ${code || 'Sem código de barras'}${store}`;
+            })
+            .join('\n');
           const message = [
             '*CONFIRMAÇÃO DE RETIRADA*',
             '',
             `Olá, ${lead.resident}!`,
             total > 1 ? `As ${total} encomendas foram retiradas na portaria.` : 'Sua encomenda foi retirada na portaria.',
+            '',
+            '*Códigos das encomendas retiradas:*',
+            itemCodes,
+            '',
             `*Retirado por:* ${collectorName}`,
             `*Data e horário:* ${pickedUpAt}`,
             `Apto ${lead.apt} • Bloco ${lead.block}`,
@@ -1173,17 +1198,25 @@
         const handleAddResident = (e) => {
           e.preventDefault();
           if (!newResident.apt.trim() || !newResident.name.trim()) return;
-          setResidents((prev) => [
-            ...prev,
-            {
-              id: `res-${Date.now()}`,
-              ...newResident,
-              apt: newResident.apt.trim(),
-              name: newResident.name.trim(),
-            },
-          ]);
+          const apt = newResident.apt.trim();
+          const block = String(newResident.block || '').trim() || 'A';
+          const name = newResident.name.trim();
+          const phone = String(newResident.phone || '').trim();
+          setResidents((prev) => {
+            const index = prev.findIndex((r) =>
+              String(r.apt || '').trim().toLowerCase() === apt.toLowerCase() &&
+              String(r.block || '').trim().toLowerCase() === block.toLowerCase() &&
+              String(r.name || '').trim().toLowerCase() === name.toLowerCase()
+            );
+            const updated = index < 0
+              ? [...prev, { id: `res-${Date.now()}`, apt, block, name, phone }]
+              : prev.map((r, i) => i === index ? { ...r, apt, block, name, phone } : r);
+            try { localStorage.setItem('portaria_residents', JSON.stringify(updated)); } catch {}
+            idbSet('residents', updated);
+            return updated;
+          });
           setNewResident({ apt: '', block: 'A', name: '', phone: '' });
-          showToast('Morador cadastrado com sucesso!');
+          showToast('Morador cadastrado/atualizado com sucesso!');
         };
 
         const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -1879,12 +1912,17 @@
                         className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                       <datalist id="residents-datalist">
-                        {residents.map((res) => (
+                        {getResidentsForCurrentApartment().map((res) => (
                           <option key={res.id} value={res.name}>
                             {`Apto ${res.apt} • Bloco ${res.block}${res.phone ? ` • ${res.phone}` : ''}`}
                           </option>
                         ))}
                       </datalist>
+                      {getResidentsForCurrentApartment().length > 1 && (
+                        <p className="text-xs text-indigo-700 mt-1">
+                          Há vários moradores neste apartamento. Escolha o nome correto na lista.
+                        </p>
+                      )}
                     </div>
 
                     <div>
@@ -3008,20 +3046,37 @@
         };
 
         const handleResidentFieldChange = (value) => {
-          const exactMatch = residents.find(
-            (r) => r.name.trim().toLowerCase() === value.trim().toLowerCase()
+          const normalizedName = value.trim().toLowerCase();
+          const apt = String(formData.apt || '').trim().toLowerCase();
+          const block = String(formData.block || '').trim().toLowerCase();
+          let candidates = residents.filter(
+            (r) => String(r.name || '').trim().toLowerCase() === normalizedName
           );
+          if (apt) candidates = candidates.filter((r) => String(r.apt || '').trim().toLowerCase() === apt);
+          if (block) candidates = candidates.filter((r) => String(r.block || '').trim().toLowerCase() === block);
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
+
           if (exactMatch) {
             setFormData((prev) => ({
               ...prev,
               apt: exactMatch.apt || prev.apt,
               block: exactMatch.block || prev.block,
               resident: exactMatch.name,
-              phone: exactMatch.phone || prev.phone,
+              phone: exactMatch.phone || '',
             }));
           } else {
-            setFormData((prev) => ({ ...prev, resident: value }));
+            setFormData((prev) => ({ ...prev, resident: value, phone: '' }));
           }
+        };
+
+        const getResidentsForCurrentApartment = (aptValue = formData.apt, blockValue = formData.block) => {
+          const apt = String(aptValue || '').trim().toLowerCase();
+          const block = String(blockValue || '').trim().toLowerCase();
+          if (!apt) return [];
+          return residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === apt &&
+            (!block || String(r.block || '').trim().toLowerCase() === block)
+          );
         };
 
         const handleAptFieldChange = (value) => {
@@ -3031,39 +3086,35 @@
             return;
           }
 
-          const aptMatches = residents.filter(
-            (r) => String(r.apt || '').trim().toLowerCase() === normalizedApt
+          const block = String(formData.block || '').trim().toLowerCase();
+          const candidates = residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === normalizedApt &&
+            (!block || String(r.block || '').trim().toLowerCase() === block)
           );
-          const currentBlock = String(formData.block || '').trim().toLowerCase();
-          const exactMatch = currentBlock
-            ? aptMatches.find((r) => String(r.block || '').trim().toLowerCase() === currentBlock)
-            : aptMatches.length === 1 ? aptMatches[0] : null;
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
 
-          if (exactMatch) {
-            setFormData((prev) => ({
-              ...prev,
-              apt: value,
-              block: exactMatch.block || prev.block,
-              resident: exactMatch.name || '',
-              phone: exactMatch.phone || '',
-            }));
-          } else {
-            setFormData((prev) => ({ ...prev, apt: value, resident: '', phone: '' }));
-          }
+          setFormData((prev) => ({
+            ...prev,
+            apt: value,
+            block: exactMatch?.block || prev.block,
+            resident: exactMatch?.name || '',
+            phone: exactMatch?.phone || '',
+          }));
         };
 
         const handleBlockFieldChange = (value) => {
           const apt = String(formData.apt || '').trim().toLowerCase();
           const block = value.trim().toLowerCase();
-          const exactMatch = residents.find(
-            (r) => String(r.apt || '').trim().toLowerCase() === apt &&
-              String(r.block || '').trim().toLowerCase() === block
+          const candidates = residents.filter((r) =>
+            String(r.apt || '').trim().toLowerCase() === apt &&
+            String(r.block || '').trim().toLowerCase() === block
           );
+          const exactMatch = candidates.length === 1 ? candidates[0] : null;
           setFormData((prev) => ({
             ...prev,
             block: value,
-            resident: exactMatch ? exactMatch.name || '' : '',
-            phone: exactMatch ? exactMatch.phone || '' : '',
+            resident: exactMatch?.name || '',
+            phone: exactMatch?.phone || '',
           }));
         };
 
@@ -3074,7 +3125,8 @@
           const phone = String(residentData.phone || '').trim();
           const index = residents.findIndex(
             (r) => String(r.apt || '').trim().toLowerCase() === apt.toLowerCase() &&
-              String(r.block || '').trim().toLowerCase() === block.toLowerCase()
+              String(r.block || '').trim().toLowerCase() === block.toLowerCase() &&
+              String(r.name || '').trim().toLowerCase() === name.toLowerCase()
           );
           const updatedResidents = index < 0
             ? [...residents, { id: `res-${Date.now()}`, apt, block, name, phone }]
@@ -3200,11 +3252,22 @@
 
           const waPhone = `55${localDigits}`;
           const total = group.items.length;
+          const itemCodes = group.items
+            .map((item, index) => {
+              const code = String(item.barcode || '').trim();
+              const store = item.carrier ? ` (${item.carrier})` : '';
+              return `${index + 1}. ${code || 'Sem código de barras'}${store}`;
+            })
+            .join('\n');
           const message = [
             '*CONFIRMAÇÃO DE RETIRADA*',
             '',
             `Olá, ${lead.resident}!`,
             total > 1 ? `As ${total} encomendas foram retiradas na portaria.` : 'Sua encomenda foi retirada na portaria.',
+            '',
+            '*Códigos das encomendas retiradas:*',
+            itemCodes,
+            '',
             `*Retirado por:* ${collectorName}`,
             `*Data e horário:* ${pickedUpAt}`,
             `Apto ${lead.apt} • Bloco ${lead.block}`,
@@ -3320,17 +3383,25 @@
         const handleAddResident = (e) => {
           e.preventDefault();
           if (!newResident.apt.trim() || !newResident.name.trim()) return;
-          setResidents((prev) => [
-            ...prev,
-            {
-              id: `res-${Date.now()}`,
-              ...newResident,
-              apt: newResident.apt.trim(),
-              name: newResident.name.trim(),
-            },
-          ]);
+          const apt = newResident.apt.trim();
+          const block = String(newResident.block || '').trim() || 'A';
+          const name = newResident.name.trim();
+          const phone = String(newResident.phone || '').trim();
+          setResidents((prev) => {
+            const index = prev.findIndex((r) =>
+              String(r.apt || '').trim().toLowerCase() === apt.toLowerCase() &&
+              String(r.block || '').trim().toLowerCase() === block.toLowerCase() &&
+              String(r.name || '').trim().toLowerCase() === name.toLowerCase()
+            );
+            const updated = index < 0
+              ? [...prev, { id: `res-${Date.now()}`, apt, block, name, phone }]
+              : prev.map((r, i) => i === index ? { ...r, apt, block, name, phone } : r);
+            try { localStorage.setItem('portaria_residents', JSON.stringify(updated)); } catch {}
+            idbSet('residents', updated);
+            return updated;
+          });
           setNewResident({ apt: '', block: 'A', name: '', phone: '' });
-          showToast('Morador cadastrado com sucesso!');
+          showToast('Morador cadastrado/atualizado com sucesso!');
         };
 
         const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -4026,12 +4097,17 @@
                         className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                       <datalist id="residents-datalist">
-                        {residents.map((res) => (
+                        {getResidentsForCurrentApartment().map((res) => (
                           <option key={res.id} value={res.name}>
                             {`Apto ${res.apt} • Bloco ${res.block}${res.phone ? ` • ${res.phone}` : ''}`}
                           </option>
                         ))}
                       </datalist>
+                      {getResidentsForCurrentApartment().length > 1 && (
+                        <p className="text-xs text-indigo-700 mt-1">
+                          Há vários moradores neste apartamento. Escolha o nome correto na lista.
+                        </p>
+                      )}
                     </div>
 
                     <div>
